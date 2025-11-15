@@ -1181,6 +1181,101 @@ begin
 end;
 $$;
 
+-- Manually resumes a sleeping task.
+-- Sets the task state to 'pending' and makes it available for workers to claim.
+create function absurd.resume_task (
+  p_queue_name text,
+  p_task_id uuid
+)
+  returns void
+  language plpgsql
+as $$
+declare
+  v_run_id uuid;
+  v_task_state text;
+  v_now timestamptz := absurd.current_time();
+begin
+  -- Verify task exists and get its state
+  execute format(
+    'select state
+       from absurd.%I
+      where task_id = $1
+      for update',
+    't_' || p_queue_name
+  )
+  into v_task_state
+  using p_task_id;
+
+  if v_task_state is null then
+    raise exception 'Task "%" not found in queue "%"', p_task_id, p_queue_name;
+  end if;
+
+  if v_task_state <> 'sleeping' then
+    raise exception 'Task "%" is not sleeping (current state: %)', p_task_id, v_task_state;
+  end if;
+
+  -- Find the most recent sleeping run for this task
+  execute format(
+    'select run_id
+       from absurd.%I
+      where task_id = $1
+        and state = ''sleeping''
+      order by created_at desc
+      limit 1
+      for update',
+    'r_' || p_queue_name
+  )
+  into v_run_id
+  using p_task_id;
+
+  -- Update run to be immediately available and set state to 'pending'
+  execute format(
+    'update absurd.%I
+        set state = ''pending'',
+            available_at = $2,
+            wake_event = null,
+            claimed_by = null,
+            claim_expires_at = null
+      where run_id = $1',
+    'r_' || p_queue_name
+  ) using v_run_id, v_now;
+
+  -- Transition task to pending state
+  execute format(
+    'update absurd.%I
+        set state = ''pending''
+      where task_id = $1',
+    't_' || p_queue_name
+  ) using p_task_id;
+
+  -- Clear any wait registrations for this run
+  execute format(
+    'delete from absurd.%I where run_id = $1',
+    'w_' || p_queue_name
+  ) using v_run_id;
+
+  -- Update the most recent checkpoint (sleep checkpoint) to current time
+  execute format(
+    'with latest_checkpoint as (
+        select task_id, checkpoint_name
+          from absurd.%I
+         where task_id = $1
+           and owner_run_id = $3
+         order by updated_at desc
+         limit 1
+     )
+     update absurd.%I c
+        set state = to_jsonb($2::text),
+            updated_at = $2
+       from latest_checkpoint lc
+      where c.task_id = lc.task_id
+        and c.checkpoint_name = lc.checkpoint_name',
+    'c_' || p_queue_name,
+    'c_' || p_queue_name
+  ) using p_task_id, v_now, v_run_id;
+end;
+$$;
+
 -- Cleans up old completed, failed, or cancelled tasks and their related data.
 -- Deletes tasks whose terminal timestamp (completed_at, failed_at, or cancelled_at)
 -- is older than the specified TTL in seconds.
